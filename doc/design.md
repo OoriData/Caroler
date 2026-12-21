@@ -9,7 +9,7 @@ These notes cover how Caroler is put together and why. Sections marked **(planne
 - **No Pydantic.** If plain dataclasses can't express something, stop and think about it rather than reaching for a validation framework.
 - **Contracts at the boundaries.** `Request` normalizes its URL on construction and rejects anything that isn't absolute http(s). Links and `Location` headers taken from a page are untrusted input, so bad ones are dropped rather than crashing the crawl. Config values are checked when they load. Type hints are kept light.
 - **Every piece usable alone.** `extract_links`, `interpret_links`, `aiohttp_fetcher`, `Frontier` and `SqliteStore` all work outside a crawl.
-- **Good HTTP citizen by default.** Caroler sends an honest User-Agent and applies a per-host delay. robots.txt, `Retry-After` and conditional GET come in later phases **(planned)**.
+- **Good HTTP citizen by default.** Caroler sends an honest User-Agent, applies a per-host delay, obeys robots.txt (including `Crawl-delay`), honours `Retry-After`, backs off on errors, and revalidates through an RFC 9111 cache instead of refetching.
 
 ## Pipeline
 
@@ -23,14 +23,14 @@ seeds ─► Frontier ──► fetch ──► interpret ──► act
   - `Request` holds the normalized URL, method, headers, priority, depth, parent id and `meta`. Its `id` is a fingerprint of the method and URL.
   - `Response` holds the status, headers with lowercase names, the body bytes and `final_url`. Two properties are computed lazily and cached: `media_type` (the Content-Type without its parameters) and `tree` (the selectolax parse of an HTML body, or `None`). A page is therefore parsed at most once, however many matchers and handlers look at it.
   - `Result` holds `items` and `links`.
-  - `Outcome` is `done`, `redirected`, `gone` or `failed`. Every finished request has exactly one.
+  - `Outcome` is `done`, `unchanged`, `redirected`, `disallowed`, `gone` or `failed`. Every finished request has exactly one. A request waiting for a retry has no outcome yet.
   - `limit` is reported only in `crawl()`'s return value and is never stored (see Limits).
 - **Stages** (`caroler.crawl`): each stage is a pool of `concurrency` workers joined by bounded `asyncio.Queue`s, so a slow stage applies backpressure upstream.
   - A request counts as *in flight* from the moment the frontier releases it until its outcome is recorded, at whichever stage it ends.
   - The crawl ends when nothing is pending and nothing is in flight.
   - An exception in any stage gives that request the outcome `failed`, gets logged, and the crawl carries on.
 - **Default stages:**
-  - fetch: aiohttp, with the timeout, body cap and User-Agent taken from `[http]`. It doesn't follow redirects (see Redirects).
+  - fetch: aiohttp, with the timeout, body cap and User-Agent taken from `[http]`, wrapped in the HTTP cache. It doesn't follow redirects (see Redirects).
   - interpret: `interpret_links`, which takes `<a>` and `<area>` hrefs from HTML pages, honours `<base>`, and resolves against `final_url`. With `dispatch()`, interpret becomes rule-driven (see Dispatch and plugins).
   - act: none.
   - scope: the seeds' hosts, with a leading `www.` ignored.
@@ -66,6 +66,13 @@ Built-in plugins:
   - *Posts:* a posts-endpoint response yields `wp_post` items. Paging follows `Link: rel="next"` at the same depth, because paging isn't a link hop.
   - Both API root forms are handled: `/wp-json/` and `/?rest_route=/`.
 
+- **`sitemaps`**:
+  - *Sources:* `Sitemap:` lines in robots.txt; anything queued with `meta['sitemap']`; and XML with a `<urlset>` or `<sitemapindex>` root.
+  - *Parsing:* the namespace-aware XML handler is ported from Crawlee (Apache-2.0, credited in the module header). It ignores extension tags such as `image:loc`, and it rejects entity declarations, which blocks billion-laughs-style expansion. Malformed XML keeps whatever parsed before the error.
+  - *Formats:* gzip is detected by its magic bytes and decompressed with a 50 MB output cap, which blocks decompression bombs. Plain-text sitemaps (one URL per line) are handled in Caroler's own code.
+  - *Output:* each URL yields a `sitemap_url` item (with `lastmod`, `changefreq` and `priority` as given) and a request. Index children are queued as sitemaps at priority 10.
+  - *Depth:* sitemaps are navigation, so a sitemap keeps its source's depth (robots.txt counts as 0), and the pages it lists are one deeper.
+
 Later, rules can also apply at the fetch stage (choosing a fetcher) and the act stage (by item `kind`). Matchers that take a `Request` already suit the fetch stage.
 
 ## Frontier and politeness
@@ -78,6 +85,67 @@ Later, rules can also apply at the fetch stage (choosing a fetcher) and the act 
 - Within a host, higher `priority` goes first. Ties are first in, first out.
 - `next_ready(now)` returns either a request, or how long to wait. It returns no wait time when only a completion can free a host. The crawl loop sleeps until that deadline or until it is woken by a new link or a completion.
 - Selection scans every host, so it is O(hosts) per release. That is fine for thousands of hosts; switch to a heap if profiling says otherwise.
+- **Per-host adjustments** let the crawl apply what it learns:
+  - `set_delay` applies a robots.txt `Crawl-delay`.
+  - `hold` keeps a host idle for a `Retry-After` or a backoff.
+  - `requeue` puts a request back for a retry, without dedup.
+  - `pause` and `resume` stop a host until its robots.txt is known.
+
+## robots.txt
+
+`caroler.robots` uses the stdlib `urllib.robotparser`. On Python 3.14 it handles `*` and `$` wildcards and longest-match. Turn it off with `[robots] obey = false`.
+
+- **One fetch per origin per run.** The fetch goes through the crawl's own fetch function, so the cache applies. A per-origin lock stops several workers fetching the same file at once.
+- **The robots.txt fetch is out-of-band.** It has no outcome and doesn't count against the request budget.
+  - The first request to a host *pauses* that host in the frontier until its robots.txt is loaded. Then the host resumes, using whatever delay now applies.
+  - So `Crawl-delay` holds from the second request on, even with per-host concurrency above 1.
+- **Status handling** follows RFC 9309:
+
+  | robots.txt response | Meaning |
+  |---|---|
+  | 2xx | The rules apply |
+  | 3xx | Followed up to 5 hops; beyond that, allow all |
+  | 4xx other than 429 | No rules: allow all |
+  | 429, 5xx or a network error | Unreachable |
+
+  For an unreachable robots.txt, `RobotsUnreachable` is raised and nothing is cached. The request is retried like any transient failure, and robots.txt is fetched again with it. When retries run out, the request ends `failed`. One temporary error therefore doesn't write off the host.
+- **Delays.** `Crawl-delay` and `Request-rate` (seconds per request) set the host's delay. The larger of the two applies, capped at `max_crawl_delay` and never less than the configured delay. A limit of the stdlib parser: a fractional `Crawl-delay` such as `0.5` is ignored.
+- **Disallowed** requests end as `disallowed`.
+- **robots.txt goes to `interpret` too**, and its in-scope links are queued; its items are dropped. This is how the `sitemaps` plugin finds `Sitemap:` lines without any extra wiring. A failure while interpreting robots.txt is logged and ignored.
+
+## Retries
+
+These are transient failures:
+
+- network errors: `OSError`, `TimeoutError` and `aiohttp.ClientError`
+- the statuses 408, 429, 500, 502, 503 and 504
+- an unreachable robots.txt
+
+**What happens:**
+
+- **Through the frontier, not in place.** The request goes back to the frontier with `meta['retries']` incremented, while other hosts carry on. That's why Caroler doesn't need tenacity.
+- **How long it waits:** the `Retry-After` value (seconds or an HTTP-date), or else `backoff * 2^retries`.
+- **The whole host is held** for that long, since what ailed one request likely affects the others.
+- **Giving up:** after `max_retries` retries, or when `Retry-After` asks for more than `max_wait`, the request ends `failed`.
+
+Retry counts aren't persisted, so a resumed run starts them again. A retried request counts against `max_requests` each time it is released.
+
+## HTTP cache
+
+`caroler.cache.cached(fetch, storage)` wraps any fetch function in RFC 9111 caching.
+
+- **The engine.** hishel 2.x provides it: a state machine that is independent of any HTTP library, plus `AsyncSqliteStorage`.
+  - Caroler's integration is the loop that drives those states. It is rewritten from hishel's private `_async_rfc.py` against hishel's public exports, with attribution (hishel is BSD-3).
+  - It converts between Caroler's `Request`/`Response` and hishel's.
+  - The cache acts as a shared cache, so responses marked `private` aren't stored.
+- **Why not elsewhere.** hishel ships no aiohttp integration. An aiohttp middleware can't easily build a response from cached bytes, so the cache sits at Caroler's fetch boundary instead, and works with any fetcher.
+  - aiohttp-client-cache was considered and rejected: it is expiry-based, and its Cache-Control revalidation isn't implemented.
+- **Results** are flagged on the `Response`:
+  - `from_cache`: the body came from the cache, either fresh or after a 304.
+  - `revalidated`: a conditional request was sent.
+- **`unchanged`.** With `[crawl] skip_unchanged` (the default), a 2xx answered from the cache ends as `unchanged` and isn't interpreted. A later crawl over the same cache therefore touches only what changed. Redirects are handled as redirects even when they come from the cache.
+- **Storage.** The cache lives at `[http] cache` (default `.caroler/http-cache.sqlite3`) and is separate from the frontier state, so it carries over between crawls.
+- **A known cost:** a fresh cache hit sends no request, but it still uses up a politeness slot.
 
 ## Persistence and resume
 
@@ -141,19 +209,20 @@ It doesn't yet strip tracking parameters, sort the query string or use the publi
 | aiohttp, not httpx or httpx2 | Pydantic forked httpx as `httpx2`, and Crawlee moved to the fork. aiohttp is mature, and it takes the proxy per request, which suits a proxy pool. |
 | Python 3.14+ | Matches Anya. The 3.14 stdlib `urllib.robotparser` handles wildcards and longest-match, so Caroler needs no extra robots.txt library. |
 | selectolax (lexbor) for HTML | Fast, and it detects the charset. Never BeautifulSoup or Parsel. |
+| Retries through the frontier, not tenacity | A retry waits out its host's delay or backoff while other hosts proceed. No extra dependency. |
+| hishel's state machine for caching | RFC 9111 done properly (validators, Vary, invalidation), independent of the HTTP client. |
 | feedparser for RSS and Atom | Copes with the real-world mess of broken feeds. It is pure Python under the BSD license, and the feeds plugin needs it, so it is a core dependency. |
 | Plugins via entry points, built-ins included | There is one discovery path, and a separately installed plugin is a peer of the built-in ones. |
 | stdlib SQLite on one dedicated thread | Gives resume without adding a dependency, and keeps blocking I/O off the event loop. |
 
 ## Planned
 
-- **HTTP caching.** RFC 9111 caching, driving hishel 2.x's state machine (which isn't tied to any HTTP library) from the fetch step. hishel has no aiohttp integration, and an aiohttp middleware can't easily build a response from cached bytes. When a revalidation returns `304`, the outcome is `unchanged`. aiohttp-client-cache was considered and rejected: it is expiry-based, and Cache-Control revalidation isn't implemented.
-- **Politeness and robots.txt:** the stdlib parser for robots.txt and `Crawl-delay`, plus `Retry-After`, exponential backoff and retries via tenacity.
 - **Dispatch on other stages:** fetch-stage rules that choose a fetcher, and act-stage rules keyed on item `kind`.
 - **More shortcuts:**
   - JSON Feed, which needs a parser besides feedparser.
   - Probing common feed paths when a page advertises no feed.
-  - **Sitemaps:** port Crawlee's parser, which is Apache-2.0. Anything only ultimate-sitemap-parser covers gets a clean-room implementation from the specs, because USP is GPL-3.0.
+  - **Sitemap extensions** (news, image, video): a clean-room implementation from the published specs if needed, because ultimate-sitemap-parser is GPL-3.0.
+- **Cache-aware politeness:** don't use up a host's delay on a fresh cache hit.
 - **Dynamic pages:** a Playwright-API browser fetcher (patchright), with a CDP endpoint mode for Lightpanda and Obscura, plus escalation when a page is blocked or needs JavaScript. impit for browser-like TLS fingerprints.
 - **Proxies and sessions:** tiered proxy escalation.
 - **Observability:** an event stream, run statistics and optional OpenTelemetry spans. Every stage already binds `request_id`, `url` and `stage` in the structlog context.

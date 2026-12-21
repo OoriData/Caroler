@@ -70,3 +70,20 @@ def test_finished_and_restore():
 def test_bad_politeness():
     with pytest.raises(ValueError):
         Politeness(concurrency=0)
+
+
+def test_requeue_hold_and_host_delay():
+    f = Frontier(Politeness(delay=1.0, concurrency=1))
+    (r,) = urls('/1')
+    f.add([r])
+    got, _ = f.next_ready(0.0)
+    f.requeue(got)  # back to pending, host slot freed
+    assert (f.pending, f.in_flight) == (1, 0)
+    f.hold('a.test', 10.0)
+    assert f.next_ready(5.0) == (None, 5.0)
+    f.set_delay('a.test', 3.0)
+    f.add(urls('/2'))
+    assert drain(f, 10.0) == ['http://a.test/1']  # concurrency 1: one at a time
+    f.complete(r)
+    assert f.next_ready(12.0) == (None, 1.0)  # host's own 3s delay, not the default 1s
+    assert drain(f, 13.0) == ['http://a.test/2']

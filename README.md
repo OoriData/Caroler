@@ -46,7 +46,7 @@ async def main():
 
     config = caroler.load_config('config.toml')  # or caroler.Config() for the defaults
     outcomes = await caroler.crawl(['https://example.com/'], act=act, config=config)
-    print(outcomes)  # Counter of done / redirected / gone / failed / limit
+    print(outcomes)  # Counter of done / unchanged / redirected / disallowed / gone / failed / limit
 
 asyncio.run(main())
 ```
@@ -57,6 +57,9 @@ What this does today:
 - It handles redirects itself, so a redirect target is deduplicated, checked against scope and spaced out by the per-host delay like any other request.
 - It waits out a per-host delay between requests, and different hosts interleave.
 - It resumes by default. The frontier is stored in `.caroler/frontier.sqlite3`, so rerunning the same crawl continues where it stopped. Requests that already have an outcome are not fetched again.
+- It obeys robots.txt, including `Crawl-delay` and `Request-rate`, capped by `max_crawl_delay`.
+- Network errors, 408, 429 and 5xx responses are retried with exponential backoff, and `Retry-After` is honoured.
+- It caches HTTP responses per RFC 9111 in `.caroler/http-cache.sqlite3`. A later crawl sends conditional requests (`If-None-Match`, `If-Modified-Since`). When the server answers `304 Not Modified`, or the cached copy is still fresh, the page ends as `unchanged` and isn't processed again.
 - `max_requests` caps how many requests one run releases. Whatever is left stays pending for the next run, so a big crawl can go in batches. `max_depth` caps how many links deep it goes.
 - Any stage can be replaced:
   - `fetch`: `async (Request) -> Response`
@@ -70,7 +73,7 @@ What this does today:
 Plugins are bundles of declarative rules. Each rule pairs a matcher, which tests the URL, the response or the page content, with a handler. `dispatch()` turns a set of plugins into an `interpret` stage:
 
 ```python
-interpret = caroler.dispatch(*caroler.load_plugins('links', 'jsonld', 'feeds', 'wordpress'))
+interpret = caroler.dispatch(*caroler.load_plugins('links', 'jsonld', 'feeds', 'sitemaps', 'wordpress'))
 outcomes = await caroler.crawl(seeds, interpret=interpret, act=act, config=config)
 ```
 
@@ -80,6 +83,7 @@ outcomes = await caroler.crawl(seeds, interpret=interpret, act=act, config=confi
 | `jsonld` | Reads embedded JSON-LD, including `@graph` | `jsonld` |
 | `feeds` | Finds RSS and Atom feeds from `<link rel="alternate">`, fetches them ahead of other links, and follows their entries | `feed`, `feed_entry` |
 | `wordpress` | Recognizes a WordPress site from any of its pages, then reads its posts through the REST API, page by page | `wp_post` |
+| `sitemaps` | Finds sitemaps through robots.txt `Sitemap:` lines, reads XML, gzip and plain-text sitemaps and sitemap indexes, and queues the pages they list | `sitemap_url` |
 
 Writing your own plugin:
 
@@ -100,7 +104,7 @@ Pass it straight to `dispatch()`. To make it available to `load_plugins()` by na
 
 Every setting has a default. To change any of them, copy [config.example.toml](config.example.toml) to `config.toml`, edit it, and load it with `caroler.load_config()`. The example file lists every key. Unknown tables or keys are errors, so a typo can't quietly fall back to a default.
 
-Not there yet: robots.txt, retries, HTTP caching, sitemaps and browsers. See [doc/design.md](doc/design.md).
+Not there yet: browsers, proxies, observability and LLM plugins. See [doc/design.md](doc/design.md).
 
 ## Install
 

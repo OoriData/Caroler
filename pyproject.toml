@@ -27,7 +27,8 @@ classifiers = [
 dependencies = [
   'aiohttp>=3.14',
   'selectolax>=1.0',  # HTML parsing (lexbor backend)
-  'feedparser>=6.0',  # RSS / Atom / JSON Feed parsing, for the feeds plugin
+  'feedparser>=6.0',  # RSS / Atom parsing, for the feeds plugin
+  'hishel[async]>=2.1,<3',  # RFC 9111 cache state machine + SQLite store (Caroler drives it; see caroler.cache)
   'structlog>=24.0',
 ]
 
@@ -37,6 +38,7 @@ links = 'caroler.plugins.links:plugin'
 jsonld = 'caroler.plugins.jsonld:plugin'
 feeds = 'caroler.plugins.feeds:plugin'
 wordpress = 'caroler.plugins.wordpress:plugin'
+sitemaps = 'caroler.plugins.sitemaps:plugin'
 
 [project.optional-dependencies]
 test = [

@@ -8,12 +8,24 @@ concurrency = 8               # workers per stage
 # max_depth = 3               # links deeper than this aren't queued; seeds are depth 0. Default: no limit
 max_redirects = 10            # redirect hops from one original request
 state = ".caroler/frontier.sqlite3"  # SQLite file that makes crawls resumable; "" for in-memory only
+skip_unchanged = true         # a response served from the HTTP cache ends as `unchanged`, not interpreted
 
 [politeness]
 delay = 1.0                   # seconds between starting consecutive requests to one host
 concurrency = 1               # requests to one host in flight at once
 
+[robots]
+obey = true                   # fetch each origin's robots.txt and skip what it disallows
+max_crawl_delay = 60.0        # cap on the delay a site's Crawl-delay / Request-rate can impose, in seconds
+
+[retry]
+# Transient failures (network errors, 408/429/5xx, unreachable robots.txt) go back to the frontier
+max_retries = 2               # retries after the first attempt
+backoff = 2.0                 # seconds before the first retry, doubling each time, unless Retry-After says otherwise
+max_wait = 300.0              # longest wait honored; a longer Retry-After gives up instead
+
 [http]
 timeout = 30.0                # seconds, total per request
 max_body = 10485760           # bytes (10 MiB); larger bodies fail the request
 # user_agent = "Caroler/<version> (+https://github.com/OoriData/Caroler)"
+cache = ".caroler/http-cache.sqlite3"  # RFC 9111 HTTP cache (conditional GET); "" for none

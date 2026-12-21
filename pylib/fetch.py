@@ -16,6 +16,10 @@ class BodyTooLarge(Exception):
     pass
 
 
+# Fetch errors worth retrying: connection trouble and timeouts (BodyTooLarge, say, is not)
+TRANSIENT_ERRORS = (OSError, TimeoutError, aiohttp.ClientError)
+
+
 def new_session(http: HttpSettings = HttpSettings()) -> aiohttp.ClientSession:
     '''A session with Caroler's User-Agent and per-request timeout.'''
     return aiohttp.ClientSession(headers={'User-Agent': http.user_agent},

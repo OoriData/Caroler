@@ -22,9 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declarative dispatch: `caroler.match` matchers (URL, response and content, combined with `&`, `|` and `~`), `Rule`, `Plugin`, `dispatch()` to build an interpret stage, and `load_plugins()` via the `caroler.plugins` entry-point group
 - `Response.media_type` and `Response.tree` (lazily parsed HTML, shared by matchers and handlers)
 - Built-in plugins: `links`, `jsonld`, `feeds` (RSS and Atom discovery and parsing; new dependency `feedparser`), and `wordpress` (REST API posts)
+- robots.txt (stdlib parser, RFC 9309 status handling): `disallowed` outcome; `Crawl-delay` / `Request-rate` set the host's delay (capped by `[robots] max_crawl_delay`); a host is paused until its robots.txt is known
+- Retries for transient failures (network errors, 408/429/5xx, unreachable robots.txt) through the frontier, with exponential backoff and `Retry-After`; new `[retry]` settings
+- RFC 9111 HTTP cache (`caroler.cache.cached`, driving hishel's state machine; new dependency `hishel[async]`): conditional GET on re-crawls, `unchanged` outcome (`[crawl] skip_unchanged`), `[http] cache` path
+- `sitemaps` plugin: robots.txt `Sitemap:` discovery, XML/gzip/plain-text sitemaps and indexes (XML handling adapted from Crawlee)
 
 ### Changed
 
 - `crawl()` takes `config=` in place of the `politeness`, `concurrency` and `state` keyword arguments
 - The aiohttp fetcher no longer follows redirects
+- 408, 429 and 5xx responses are retried before ending as `failed`
 - The default scope treats `www.` hosts as the same site

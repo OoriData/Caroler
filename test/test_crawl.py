@@ -4,13 +4,16 @@ import time
 from collections import Counter
 from dataclasses import replace
 
-from caroler.config import Config, CrawlSettings
+from caroler.config import Config, CrawlSettings, HttpSettings, RetrySettings, RobotsSettings
 from caroler.crawl import crawl, same_hosts
 from caroler.frontier import Politeness
+from caroler.links import interpret_links
 from caroler.model import Outcome, Request, Response, Result
 from caroler.store import SqliteStore
 
-FAST = Config(crawl=CrawlSettings(concurrency=2, state=None), politeness=Politeness(delay=0, concurrency=2))
+# No robots.txt, cache or retries unless a test turns them on, so each test sees only what it's about
+FAST = Config(crawl=CrawlSettings(concurrency=2, state=None), politeness=Politeness(delay=0, concurrency=2),
+              robots=RobotsSettings(obey=False), retry=RetrySettings(max_retries=0), http=HttpSettings(cache=None))
 
 
 def cfg(**crawl_settings):
@@ -227,3 +230,143 @@ async def test_crawl_with_plugins():
     assert set(fetched[1:3]) == {'http://a.test/feed.xml', api}  # shortcuts jump the queue
     kinds = Counter(i['kind'] for i in items)
     assert kinds == {'jsonld': 3, 'feed': 1, 'feed_entry': 1, 'wp_post': 1}
+
+
+# Phase 3: robots.txt, retries, cache
+
+def routes_fetcher(routes, log):
+    '''Serves {url: [(status, body, headers), …]}: successive fetches step through the list, the last repeating.
+    An Exception in place of a tuple is raised. Unknown URLs are 404.'''
+    served = Counter()
+
+    async def fetch(request):
+        log.append(request.url)
+        steps = routes.get(request.url, [(404, '', {})])
+        step = steps[min(served[request.url], len(steps) - 1)]
+        served[request.url] += 1
+        if isinstance(step, Exception):
+            raise step
+        status, body, headers = step
+        body = body.encode() if isinstance(body, str) else body
+        return Response(request, status, {'content-type': 'text/html', **headers}, body, request.url, 'site')
+    return fetch
+
+
+def with_(**tables):
+    return replace(FAST, **tables)
+
+
+async def test_robots_disallow_and_sitemaps_from_robots():
+    from caroler.dispatch import dispatch, load_plugins
+    routes = {
+        'http://a.test/robots.txt': [(200, 'User-agent: *\nDisallow: /private\nSitemap: http://a.test/sm.xml\n',
+                                      {'content-type': 'text/plain'})],
+        'http://a.test/': [(200, html('/private/x', '/public'), {})],
+        'http://a.test/public': [(200, '', {})],
+        'http://a.test/sm.xml': [(200, '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                                       '<url><loc>http://a.test/from-sitemap</loc></url></urlset>',
+                                  {'content-type': 'application/xml'})],
+        'http://a.test/from-sitemap': [(200, '', {})],
+    }
+    fetched = []
+    outcomes = await crawl(['http://a.test/'], fetch=routes_fetcher(routes, fetched),
+                           interpret=dispatch(*load_plugins('links', 'sitemaps')),
+                           config=with_(robots=RobotsSettings()))
+    assert fetched.count('http://a.test/robots.txt') == 1
+    assert 'http://a.test/private/x' not in fetched
+    assert {'http://a.test/sm.xml', 'http://a.test/from-sitemap'} <= set(fetched)
+    assert outcomes == {Outcome.DONE: 4, Outcome.DISALLOWED: 1}
+
+
+async def test_retry_after_then_success():
+    routes = {'http://a.test/': [(503, '', {'retry-after': '0'}), (429, '', {}), (200, '', {})]}
+    fetched = []
+    outcomes = await crawl(['http://a.test/'], fetch=routes_fetcher(routes, fetched),
+                           config=with_(retry=RetrySettings(max_retries=2, backoff=0.01)))
+    assert fetched == ['http://a.test/'] * 3
+    assert outcomes == {Outcome.DONE: 1}
+
+
+async def test_transient_errors_retry_until_given_up():
+    routes = {'http://a.test/': [ConnectionResetError('reset')], 'http://a.test/b': [TimeoutError()]}
+    fetched = []
+    outcomes = await crawl(['http://a.test/', 'http://a.test/b'], fetch=routes_fetcher(routes, fetched),
+                           config=with_(retry=RetrySettings(max_retries=1, backoff=0)))
+    assert sorted(fetched) == ['http://a.test/', 'http://a.test/', 'http://a.test/b', 'http://a.test/b']
+    assert outcomes == {Outcome.FAILED: 2}
+
+
+async def test_retry_after_beyond_max_wait_gives_up():
+    routes = {'http://a.test/': [(429, '', {'retry-after': '3600'})]}
+    fetched = []
+    outcomes = await crawl(['http://a.test/'], fetch=routes_fetcher(routes, fetched),
+                           config=with_(retry=RetrySettings(max_wait=60)))
+    assert fetched == ['http://a.test/'] and outcomes == {Outcome.FAILED: 1}
+
+
+async def test_unreachable_robots_retries_then_fails():
+    routes = {'http://a.test/robots.txt': [(503, '', {})]}
+    fetched = []
+    outcomes = await crawl(['http://a.test/'], fetch=routes_fetcher(routes, fetched),
+                           config=with_(robots=RobotsSettings(), retry=RetrySettings(max_retries=1, backoff=0)))
+    assert fetched == ['http://a.test/robots.txt'] * 2  # the page itself is never fetched
+    assert outcomes == {Outcome.FAILED: 1}
+
+
+async def test_recrawl_is_unchanged_through_the_cache(tmp_path):
+    fetched, interpreted = [], []
+
+    async def origin(request):
+        '''/ has an ETag and must be revalidated; /b is fresh for an hour.'''
+        fetched.append(request.url)
+        if request.url == 'http://a.test/':
+            headers = {'content-type': 'text/html', 'etag': '"1"', 'cache-control': 'no-cache'}
+            if request.headers.get('if-none-match') == '"1"':
+                return Response(request, 304, headers, b'', request.url, 'site')
+            return Response(request, 200, headers, html('/b'), request.url, 'site')
+        return Response(request, 200, {'content-type': 'text/html', 'cache-control': 'max-age=3600'}, b'',
+                        request.url, 'site')
+
+    async def interpret(response):
+        interpreted.append(response.request.url)
+        return await interpret_links(response)
+
+    config = with_(http=HttpSettings(cache=str(tmp_path / 'cache.sqlite3')))
+    assert await crawl(['http://a.test/'], fetch=origin, interpret=interpret, config=config) == {Outcome.DONE: 2}
+    # A new crawl (fresh frontier) over the same cache: / revalidates with a 304, so it isn't interpreted
+    fetched.clear()
+    interpreted.clear()
+    assert await crawl(['http://a.test/'], fetch=origin, interpret=interpret, config=config) == {Outcome.UNCHANGED: 1}
+    assert fetched == ['http://a.test/'] and interpreted == []
+    # Opting out of skipping: cached pages are interpreted again, /b served fresh from the cache with no request
+    fetched.clear()
+    config = replace(config, crawl=replace(config.crawl, skip_unchanged=False))
+    assert await crawl(['http://a.test/'], fetch=origin, interpret=interpret, config=config) == {Outcome.DONE: 2}
+    assert fetched == ['http://a.test/'] and interpreted == ['http://a.test/', 'http://a.test/b']
+
+
+async def test_robots_crawl_delay_applies_capped():
+    starts = []
+    routes = {'http://a.test/robots.txt': [(200, 'User-agent: *\nCrawl-delay: 30\n', {'content-type': 'text/plain'})]}
+    inner = routes_fetcher(routes, [])
+
+    async def fetch(request):
+        if not request.url.endswith('/robots.txt'):
+            starts.append(time.monotonic())
+            return Response(request, 200, {}, b'', request.url, 'site')
+        return await inner(request)
+
+    await crawl(['http://a.test/1', 'http://a.test/2', 'http://a.test/3'], fetch=fetch,
+                config=with_(robots=RobotsSettings(max_crawl_delay=0.05)))
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert len(gaps) == 2 and min(gaps) >= 0.045  # 30s asked, capped to 0.05s; the configured delay is 0
+
+
+def test_parse_retry_after():
+    from datetime import datetime, UTC
+    from caroler.crawl import parse_retry_after
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    assert parse_retry_after('120') == 120.0
+    assert parse_retry_after('Thu, 01 Jan 2026 12:01:30 GMT', now) == 90.0
+    assert parse_retry_after('Thu, 01 Jan 2026 11:00:00 GMT', now) == 0.0
+    assert parse_retry_after('soon') is None and parse_retry_after(None) is None and parse_retry_after('-5') is None

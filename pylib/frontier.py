@@ -32,6 +32,7 @@ class _Host:
     queue: list = field(default_factory=list)  # heap of (-priority, seq, request)
     next_at: float = float('-inf')  # earliest time the next request may start
     in_flight: int = 0
+    delay: float | None = None  # this host's own delay (e.g. robots.txt Crawl-delay); None means the default
 
 
 class Frontier:
@@ -88,7 +89,7 @@ class Frontier:
         if best is None:
             return None, (None if soonest is None else soonest - now)
         _, _, request = heapq.heappop(best.queue)
-        best.next_at = now + self.politeness.delay
+        best.next_at = now + (self.politeness.delay if best.delay is None else best.delay)
         best.in_flight += 1
         self.pending -= 1
         self.in_flight += 1
@@ -98,6 +99,30 @@ class Frontier:
         '''Mark a released request as finished, freeing its host's slot.'''
         self._hosts[request.host].in_flight -= 1
         self.in_flight -= 1
+
+    def requeue(self, request: Request) -> None:
+        '''Put a released request back as pending (to retry it), freeing its host's slot.'''
+        self.complete(request)
+        self._push(request)
+
+    def hold(self, host: str, until: float) -> None:
+        '''Keep a host from starting anything before `until` (Retry-After, backoff).'''
+        state = self._hosts.setdefault(host, _Host())
+        state.next_at = max(state.next_at, until)
+
+    def pause(self, host: str) -> None:
+        '''Release nothing more to this host until resume() (e.g. while its robots.txt is unknown).'''
+        self._hosts.setdefault(host, _Host()).next_at = float('inf')
+
+    def resume(self, host: str, now: float) -> None:
+        '''Undo pause(): the host's next request may start one delay after `now`. No-op if not paused.'''
+        state = self._hosts.get(host)
+        if state is not None and state.next_at == float('inf'):
+            state.next_at = now + (self.politeness.delay if state.delay is None else state.delay)
+
+    def set_delay(self, host: str, delay: float) -> None:
+        '''Give one host its own delay between request starts, in place of the default.'''
+        self._hosts.setdefault(host, _Host()).delay = delay
 
     def _push(self, r: Request) -> None:
         host = self._hosts.setdefault(r.host, _Host())

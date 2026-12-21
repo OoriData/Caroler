@@ -17,6 +17,8 @@ class Outcome(StrEnum):
     GONE = 'gone'      # 404 / 410
     FAILED = 'failed'  # error status, or an exception in any stage
     REDIRECTED = 'redirected'  # 3xx; the target, if in scope, was queued as its own request
+    UNCHANGED = 'unchanged'  # served from the HTTP cache (fresh, or revalidated with a 304); not interpreted
+    DISALLOWED = 'disallowed'  # robots.txt says no
     # Not persisted: reported by crawl() for requests left pending when the request budget ran out
     LIMIT = 'limit'
 
@@ -60,6 +62,8 @@ class Response:
     body: bytes
     final_url: str
     fetcher: str
+    from_cache: bool = False  # the body came from the HTTP cache
+    revalidated: bool = False  # a conditional request was sent; with from_cache, the server said 304
 
     @cached_property
     def media_type(self) -> str:

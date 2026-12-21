@@ -1,0 +1,68 @@
+[build-system]
+requires = ['hatchling']
+build-backend = 'hatchling.build'
+
+[project]
+name = 'caroler'
+dynamic = ['version']
+description = 'asyncio-native web crawling framework: staged queues, declarative plugin dispatch, unified observability'
+readme = 'README.md'
+requires-python = '>=3.14'
+license = 'Apache-2.0'
+keywords = ['web', 'crawler', 'scraper', 'asyncio', 'aiohttp', 'spider']
+authors = [
+  { name = 'Uche Ogbuji', email = 'uche@oori.dev' },
+]
+classifiers = [
+  'Development Status :: 2 - Pre-Alpha',
+  'Framework :: AsyncIO',
+  'Operating System :: OS Independent',
+  'Programming Language :: Python',
+  'Programming Language :: Python :: 3.14',
+  'Intended Audience :: Developers',
+  'Topic :: Internet :: WWW/HTTP',
+  'Topic :: Internet :: WWW/HTTP :: Indexing/Search',
+  'Topic :: Software Development :: Libraries :: Python Modules',
+]
+dependencies = [
+  'aiohttp>=3.14',
+  'structlog>=24.0',
+]
+
+[project.optional-dependencies]
+test = [
+  'pytest>=8',
+  'pytest-asyncio',
+]
+
+[project.urls]
+Documentation = 'https://github.com/OoriData/Caroler#readme'
+Issues = 'https://github.com/OoriData/Caroler/issues'
+Source = 'https://github.com/OoriData/Caroler'
+Changelog = 'https://github.com/OoriData/Caroler/blob/main/CHANGELOG.md'
+
+[tool.hatch.version]
+path = 'pylib/__about__.py'
+
+[tool.hatch.build.targets.wheel]
+only-include = ['pylib']
+
+[tool.hatch.build.sources]
+'pylib' = 'caroler'
+
+[tool.pytest.ini_options]
+testpaths = ['test']
+addopts = '-m "not integration"'
+markers = [
+  'integration: touches unowned code or live services (DB, HTTP, browser); excluded from the default run',
+]
+asyncio_mode = 'auto'
+asyncio_default_fixture_loop_scope = 'function'
+
+[tool.ruff]
+target-version = 'py314'
+line-length = 120
+lint.select = ['E', 'F']
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = 'all'

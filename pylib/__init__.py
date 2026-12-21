@@ -1,5 +1,11 @@
 # SPDX-FileCopyrightText: 2026-present Oori Data <info@oori.dev>
 # SPDX-License-Identifier: Apache-2.0
-'''Caroler: asyncio-native web crawling framework. See PLAN.md for the design.'''
+'''Caroler: asyncio-native web crawling framework.'''
 
 from caroler.__about__ import __version__  # noqa: F401
+from caroler.crawl import crawl, same_hosts  # noqa: F401
+from caroler.fetch import aiohttp_fetcher, new_session  # noqa: F401
+from caroler.frontier import Frontier, Politeness  # noqa: F401
+from caroler.links import extract_links, interpret_links  # noqa: F401
+from caroler.model import Outcome, Request, Response, Result  # noqa: F401
+from caroler.store import SqliteStore  # noqa: F401

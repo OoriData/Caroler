@@ -2,7 +2,7 @@
 
 An asyncio-native web crawling framework, for people who want the complexity of crawling organized as **stages, queues and declarative rules** rather than as a class hierarchy of crawlers.
 
-> **Status: pre-alpha.** The package is seeded; the design lives in [PLAN.md](PLAN.md). Nothing here is stable yet.
+> **Status: pre-alpha.** The core crawl loop works (see [Quick start](#quick-start)). Most of what's described under *Design* is still to come. The design notes live in [doc/design.md](doc/design.md). Nothing here is stable yet.
 
 ## Why another crawler?
 
@@ -33,6 +33,40 @@ Caroler started as a way to scratch the author's own crawling itches, and it bor
 - **Dynamic pages when needed.** Browser fetchers (Playwright and its stealth variants) are optional. A fetch escalates to a browser only for hosts that need one.
 - **One observability story.** structlog for logs and optional OpenTelemetry for traces. Every log line and span carries the same request identity, from the frontier through to the action stage.
 - **Pythonic.** Caroler uses plain dataclasses (no Pydantic), dict and registry dispatch, and functions over subclasses. Type hints are used in moderation, and contracts are checked at the boundaries.
+
+## Quick start
+
+```python
+import asyncio
+import caroler
+
+async def main():
+    async def act(result):
+        print(result.request.depth, result.request.url)
+
+    outcomes = await caroler.crawl(
+        ['https://example.com/'],
+        act=act,
+        politeness=caroler.Politeness(delay=2.0),  # seconds between requests to any one host
+    )
+    print(outcomes)  # Counter of done / gone / failed
+
+asyncio.run(main())
+```
+
+What this does today:
+
+- It follows links from HTML pages and stays on the seeds' hosts unless you pass a `scope` predicate.
+- It waits out a per-host delay between requests, and different hosts interleave.
+- It resumes by default. The frontier is stored in `.caroler/frontier.sqlite3`, so rerunning the same crawl continues where it stopped. Requests that already have an outcome are not fetched again. Pass `state=` to use another file, or `state=None` to keep everything in memory.
+- Any stage can be replaced:
+  - `fetch`: `async (Request) -> Response`
+  - `interpret`: `async (Response) -> Result`
+  - `act`: `async (Result) -> None`
+
+  Every stage can also be called on its own, outside a crawl.
+
+Not there yet: request limits, robots.txt, retries, HTTP caching, plugins, and browsers. See [doc/design.md](doc/design.md).
 
 ## Install
 
@@ -65,8 +99,7 @@ The default run is unit-only. Tests marked `integration` touch live services suc
 |---|---|
 | `pylib/` | Library source, installed as the `caroler` package |
 | `test/` | Test suite |
-| `PLAN.md` | Architecture, decisions and roadmap |
-| `GENESIS.md` | The original motivation and research notes |
+| `doc/` | Design notes and decisions |
 
 ## License
 

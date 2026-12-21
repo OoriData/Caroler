@@ -48,3 +48,6 @@ nosetests.xml
 
 # Hypothesis property-based testing cache
 .hypothesis/
+
+# Caroler crawl state (default frontier location)
+.caroler/

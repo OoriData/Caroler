@@ -9,10 +9,13 @@ from caroler.url import fingerprint, host_of, normalize
 
 
 class Outcome(StrEnum):
-    '''How a request ended. Every request gets exactly one.'''
+    '''How a request ended. Every finished request gets exactly one.'''
     DONE = 'done'      # fetched, interpreted and acted on
     GONE = 'gone'      # 404 / 410
     FAILED = 'failed'  # error status, or an exception in any stage
+    REDIRECTED = 'redirected'  # 3xx; the target, if in scope, was queued as its own request
+    # Not persisted: reported by crawl() for requests left pending when the request budget ran out
+    LIMIT = 'limit'
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,7 @@ class Request:
     Something to fetch. The URL is normalized on construction (ValueError if it isn't absolute http(s)),
     and `id` is derived from method + URL, so equal requests deduplicate.
     `meta` is free for plugins, but must be JSON-serializable, since the frontier persists it.
+    The crawl itself uses meta['redirects'] (redirect hops so far).
     '''
     url: str
     method: str = 'GET'

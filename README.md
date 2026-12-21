@@ -44,21 +44,20 @@ async def main():
     async def act(result):
         print(result.request.depth, result.request.url)
 
-    outcomes = await caroler.crawl(
-        ['https://example.com/'],
-        act=act,
-        politeness=caroler.Politeness(delay=2.0),  # seconds between requests to any one host
-    )
-    print(outcomes)  # Counter of done / gone / failed
+    config = caroler.load_config('config.toml')  # or caroler.Config() for the defaults
+    outcomes = await caroler.crawl(['https://example.com/'], act=act, config=config)
+    print(outcomes)  # Counter of done / redirected / gone / failed / limit
 
 asyncio.run(main())
 ```
 
 What this does today:
 
-- It follows links from HTML pages and stays on the seeds' hosts unless you pass a `scope` predicate.
+- It follows links from HTML pages and stays on the seeds' hosts unless you pass a `scope` predicate. `example.com` and `www.example.com` count as the same host.
+- It handles redirects itself, so a redirect target is deduplicated, checked against scope and spaced out by the per-host delay like any other request.
 - It waits out a per-host delay between requests, and different hosts interleave.
-- It resumes by default. The frontier is stored in `.caroler/frontier.sqlite3`, so rerunning the same crawl continues where it stopped. Requests that already have an outcome are not fetched again. Pass `state=` to use another file, or `state=None` to keep everything in memory.
+- It resumes by default. The frontier is stored in `.caroler/frontier.sqlite3`, so rerunning the same crawl continues where it stopped. Requests that already have an outcome are not fetched again.
+- `max_requests` caps how many requests one run releases. Whatever is left stays pending for the next run, so a big crawl can go in batches. `max_depth` caps how many links deep it goes.
 - Any stage can be replaced:
   - `fetch`: `async (Request) -> Response`
   - `interpret`: `async (Response) -> Result`
@@ -66,7 +65,11 @@ What this does today:
 
   Every stage can also be called on its own, outside a crawl.
 
-Not there yet: request limits, robots.txt, retries, HTTP caching, plugins, and browsers. See [doc/design.md](doc/design.md).
+## Configuration
+
+Every setting has a default. To change any of them, copy [config.example.toml](config.example.toml) to `config.toml`, edit it, and load it with `caroler.load_config()`. The example file lists every key. Unknown tables or keys are errors, so a typo can't quietly fall back to a default.
+
+Not there yet: robots.txt, retries, HTTP caching, plugins and browsers. See [doc/design.md](doc/design.md).
 
 ## Install
 
@@ -100,6 +103,7 @@ The default run is unit-only. Tests marked `integration` touch live services suc
 | `pylib/` | Library source, installed as the `caroler` package |
 | `test/` | Test suite |
 | `doc/` | Design notes and decisions |
+| `config.example.toml` | Every setting, with its default |
 
 ## License
 

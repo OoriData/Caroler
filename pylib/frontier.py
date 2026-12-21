@@ -21,8 +21,10 @@ class Politeness:
     concurrency: int = 1  # requests to the host in flight at once
 
     def __post_init__(self):
-        if self.delay < 0 or self.concurrency < 1:
-            raise ValueError(f'Bad politeness settings: {self}')
+        if not (isinstance(self.delay, (int, float)) and self.delay >= 0):
+            raise ValueError('politeness.delay must be a number >= 0')
+        if not (isinstance(self.concurrency, int) and self.concurrency >= 1):
+            raise ValueError('politeness.concurrency must be an int >= 1')
 
 
 @dataclass

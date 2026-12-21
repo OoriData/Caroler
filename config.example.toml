@@ -1,0 +1,19 @@
+# Caroler settings. Copy to config.toml and load with caroler.load_config('config.toml').
+# Every key is optional: leave it out to keep the default shown here.
+# Unknown tables or keys are errors.
+
+[crawl]
+concurrency = 8               # workers per stage
+# max_requests = 1000         # requests released per run; the rest stay pending for the next run. Default: no limit
+# max_depth = 3               # links deeper than this aren't queued; seeds are depth 0. Default: no limit
+max_redirects = 10            # redirect hops from one original request
+state = ".caroler/frontier.sqlite3"  # SQLite file that makes crawls resumable; "" for in-memory only
+
+[politeness]
+delay = 1.0                   # seconds between starting consecutive requests to one host
+concurrency = 1               # requests to one host in flight at once
+
+[http]
+timeout = 30.0                # seconds, total per request
+max_body = 10485760           # bytes (10 MiB); larger bodies fail the request
+# user_agent = "Caroler/<version> (+https://github.com/OoriData/Caroler)"

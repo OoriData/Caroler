@@ -27,8 +27,16 @@ classifiers = [
 dependencies = [
   'aiohttp>=3.14',
   'selectolax>=1.0',  # HTML parsing (lexbor backend)
+  'feedparser>=6.0',  # RSS / Atom / JSON Feed parsing, for the feeds plugin
   'structlog>=24.0',
 ]
+
+# Built-in plugins, registered like any third-party plugin would be
+[project.entry-points.'caroler.plugins']
+links = 'caroler.plugins.links:plugin'
+jsonld = 'caroler.plugins.jsonld:plugin'
+feeds = 'caroler.plugins.feeds:plugin'
+wordpress = 'caroler.plugins.wordpress:plugin'
 
 [project.optional-dependencies]
 test = [

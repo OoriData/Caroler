@@ -21,7 +21,7 @@ seeds ─► Frontier ──► fetch ──► interpret ──► act
 
 - **Records** (`caroler.model`):
   - `Request` holds the normalized URL, method, headers, priority, depth, parent id and `meta`. Its `id` is a fingerprint of the method and URL.
-  - `Response` holds the status, headers with lowercase names, the body bytes and `final_url`.
+  - `Response` holds the status, headers with lowercase names, the body bytes and `final_url`. Two properties are computed lazily and cached: `media_type` (the Content-Type without its parameters) and `tree` (the selectolax parse of an HTML body, or `None`). A page is therefore parsed at most once, however many matchers and handlers look at it.
   - `Result` holds `items` and `links`.
   - `Outcome` is `done`, `redirected`, `gone` or `failed`. Every finished request has exactly one.
   - `limit` is reported only in `crawl()`'s return value and is never stored (see Limits).
@@ -31,9 +31,42 @@ seeds ─► Frontier ──► fetch ──► interpret ──► act
   - An exception in any stage gives that request the outcome `failed`, gets logged, and the crawl carries on.
 - **Default stages:**
   - fetch: aiohttp, with the timeout, body cap and User-Agent taken from `[http]`. It doesn't follow redirects (see Redirects).
-  - interpret: `interpret_links`, which takes `<a>` and `<area>` hrefs from HTML pages, honours `<base>`, and resolves against `final_url`.
+  - interpret: `interpret_links`, which takes `<a>` and `<area>` hrefs from HTML pages, honours `<base>`, and resolves against `final_url`. With `dispatch()`, interpret becomes rule-driven (see Dispatch and plugins).
   - act: none.
   - scope: the seeds' hosts, with a leading `www.` ignored.
+
+## Dispatch and plugins
+
+`dispatch(*plugins)` builds an `interpret` stage from declarative rules, so `crawl()` itself didn't change to support them.
+
+- **Matchers** (`caroler.match`) are predicates that combine with `&`, `|` and `~`. Any `(Response) -> bool` function also works as a matcher.
+  - URL: `host`, `path`, `url_re`. These globs and patterns also accept a `Request`, so they can serve fetch-stage rules later.
+  - Response: `status`, `content_type` (a glob over the media type), `header`, and `is_html`.
+  - Content: `css`, `generator` (`<meta name="generator">`) and `link_rel`. They read the shared parse and are `False` for responses that aren't HTML.
+- **A `Rule`** has `match`, `handler` (`async (Response) -> Result`), `priority`, `final` and `name`.
+  - For each response, the matching rules run from highest priority down. Their results merge: items are concatenated, and links are deduplicated with the first one kept.
+  - A matching `final` rule stops every rule below it. That's how a specialized plugin *replaces* generic handling rather than adding to it.
+  - Equal priorities keep plugin order, then rule order.
+- **A `Plugin`** is a name, its rules and a description. Plugins are found through the `caroler.plugins` entry-point group. Caroler registers its own plugins in its `pyproject.toml` exactly as a separately installed package would. `load_plugins(*names)` returns plugins in the order named, and raises an error on an unknown name.
+- **Items** are plain dicts with a `kind` key. The `act` stage receives them in `Result.items`.
+- **A handler that raises** fails the request, the same as any other interpret error.
+- **Priority between requests:** a link's `Request.priority` orders the queue within a host. The shortcut plugins use it so that feeds and APIs are fetched before ordinary pages.
+
+Built-in plugins:
+
+- **`links`**: `interpret_links` as a rule on `is_html`.
+- **`jsonld`**: `script[type="application/ld+json"]` blocks. Each object, or each `@graph` member, becomes a `jsonld` item with its `@type`. Malformed blocks are skipped.
+- **`feeds`**:
+  - *Discovery:* RSS and Atom `<link rel="alternate">` URLs are queued at priority 10.
+  - *Parsing:* a response is treated as a feed by its media type, or by sniffing a generic-XML body for an `rss`, `feed` or `rdf:RDF` root. It yields a `feed` item and one `feed_entry` item per entry, and follows each entry's link.
+  - Only absolute entry links are followed. feedparser treats an RSS `<guid>` as a permalink, so a relative "link" is usually a guid that isn't a URL. feedparser itself resolves Atom's `xml:base`.
+  - feedparser runs in `asyncio.to_thread` and always gets bytes, since it treats a `str` as a URL to open. JSON Feed isn't supported, because feedparser 6.0 doesn't parse it.
+- **`wordpress`**: the example of content-based specialization.
+  - *Detection:* an HTML page with `<link rel="https://api.w.org/">` (which also gives the API root) or a `WordPress` generator tag queues the posts endpoint at priority 10. Every page of the site queues the same URL and the frontier deduplicates it.
+  - *Posts:* a posts-endpoint response yields `wp_post` items. Paging follows `Link: rel="next"` at the same depth, because paging isn't a link hop.
+  - Both API root forms are handled: `/wp-json/` and `/?rest_route=/`.
+
+Later, rules can also apply at the fetch stage (choosing a fetcher) and the act stage (by item `kind`). Matchers that take a `Request` already suit the fetch stage.
 
 ## Frontier and politeness
 
@@ -108,14 +141,18 @@ It doesn't yet strip tracking parameters, sort the query string or use the publi
 | aiohttp, not httpx or httpx2 | Pydantic forked httpx as `httpx2`, and Crawlee moved to the fork. aiohttp is mature, and it takes the proxy per request, which suits a proxy pool. |
 | Python 3.14+ | Matches Anya. The 3.14 stdlib `urllib.robotparser` handles wildcards and longest-match, so Caroler needs no extra robots.txt library. |
 | selectolax (lexbor) for HTML | Fast, and it detects the charset. Never BeautifulSoup or Parsel. |
+| feedparser for RSS and Atom | Copes with the real-world mess of broken feeds. It is pure Python under the BSD license, and the feeds plugin needs it, so it is a core dependency. |
+| Plugins via entry points, built-ins included | There is one discovery path, and a separately installed plugin is a peer of the built-in ones. |
 | stdlib SQLite on one dedicated thread | Gives resume without adding a dependency, and keeps blocking I/O off the event loop. |
 
 ## Planned
 
 - **HTTP caching.** RFC 9111 caching, driving hishel 2.x's state machine (which isn't tied to any HTTP library) from the fetch step. hishel has no aiohttp integration, and an aiohttp middleware can't easily build a response from cached bytes. When a revalidation returns `304`, the outcome is `unchanged`. aiohttp-client-cache was considered and rejected: it is expiry-based, and Cache-Control revalidation isn't implemented.
 - **Politeness and robots.txt:** the stdlib parser for robots.txt and `Crawl-delay`, plus `Retry-After`, exponential backoff and retries via tenacity.
-- **Declarative dispatch:** `Rule` objects that pair a matcher on the URL, the response or the content with a handler. Plugins are data, loaded from the `caroler.plugins` entry points.
-- **Shortcut plugins:** JSON-LD, feed autodiscovery (feedparser), sitemaps and the WordPress REST API.
+- **Dispatch on other stages:** fetch-stage rules that choose a fetcher, and act-stage rules keyed on item `kind`.
+- **More shortcuts:**
+  - JSON Feed, which needs a parser besides feedparser.
+  - Probing common feed paths when a page advertises no feed.
   - **Sitemaps:** port Crawlee's parser, which is Apache-2.0. Anything only ultimate-sitemap-parser covers gets a clean-room implementation from the specs, because USP is GPL-3.0.
 - **Dynamic pages:** a Playwright-API browser fetcher (patchright), with a CDP endpoint mode for Lightpanda and Obscura, plus escalation when a page is blocked or needs JavaScript. impit for browser-like TLS fingerprints.
 - **Proxies and sessions:** tiered proxy escalation.

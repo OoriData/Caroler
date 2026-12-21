@@ -15,7 +15,11 @@ def extract_links(html: bytes | str, base_url: str) -> list[str]:
     Absolute, normalized http(s) URLs from <a>/<area> hrefs, in document order, without duplicates.
     Honors <base href>. Hrefs that don't resolve to http(s) (mailto:, javascript:, junk) are dropped.
     '''
-    tree = LexborHTMLParser(html, encoding=True)  # bytes: detect charset from BOM / <meta>
+    return links_in(LexborHTMLParser(html, encoding=True), base_url)  # bytes: detect charset from BOM / <meta>
+
+
+def links_in(tree: LexborHTMLParser, base_url: str) -> list[str]:
+    '''extract_links over an already-parsed tree.'''
     base = tree.css_first('base[href]')
     if base:
         base_url = urljoin(base_url, base.attributes['href'] or '')
@@ -31,8 +35,8 @@ def extract_links(html: bytes | str, base_url: str) -> list[str]:
 async def interpret_links(response: Response) -> Result:
     '''Default interpret stage: an HTML page's links become requests one level deeper.'''
     request = response.request
-    if 'html' not in response.headers.get('content-type', ''):
+    if response.tree is None:
         return Result(request)
     links = tuple(Request(url, depth=request.depth + 1, parent=request.id)
-                  for url in extract_links(response.body, response.final_url))
+                  for url in links_in(response.tree, response.final_url))
     return Result(request, links=links)

@@ -65,11 +65,42 @@ What this does today:
 
   Every stage can also be called on its own, outside a crawl.
 
+## Plugins
+
+Plugins are bundles of declarative rules. Each rule pairs a matcher, which tests the URL, the response or the page content, with a handler. `dispatch()` turns a set of plugins into an `interpret` stage:
+
+```python
+interpret = caroler.dispatch(*caroler.load_plugins('links', 'jsonld', 'feeds', 'wordpress'))
+outcomes = await caroler.crawl(seeds, interpret=interpret, act=act, config=config)
+```
+
+| Plugin | What it does | Items |
+|---|---|---|
+| `links` | Follows `<a>` and `<area>` links on HTML pages. This is the default `interpret`. | — |
+| `jsonld` | Reads embedded JSON-LD, including `@graph` | `jsonld` |
+| `feeds` | Finds RSS and Atom feeds from `<link rel="alternate">`, fetches them ahead of other links, and follows their entries | `feed`, `feed_entry` |
+| `wordpress` | Recognizes a WordPress site from any of its pages, then reads its posts through the REST API, page by page | `wp_post` |
+
+Writing your own plugin:
+
+```python
+from caroler import Plugin, Result, Rule
+from caroler.match import host, path
+
+async def infobox(response):
+    rows = response.tree.css('table.infobox tr')  # the page is parsed once and shared
+    return Result(response.request, items=({'kind': 'infobox', 'rows': len(rows)},))
+
+plugin = Plugin('wikipedia', [Rule(host('*.wikipedia.org') & path('/wiki/*'), infobox)])
+```
+
+Pass it straight to `dispatch()`. To make it available to `load_plugins()` by name, publish it under the `caroler.plugins` entry-point group. See [doc/design.md](doc/design.md#dispatch-and-plugins) for how rule priority and `final` work.
+
 ## Configuration
 
 Every setting has a default. To change any of them, copy [config.example.toml](config.example.toml) to `config.toml`, edit it, and load it with `caroler.load_config()`. The example file lists every key. Unknown tables or keys are errors, so a typo can't quietly fall back to a default.
 
-Not there yet: robots.txt, retries, HTTP caching, plugins and browsers. See [doc/design.md](doc/design.md).
+Not there yet: robots.txt, retries, HTTP caching, sitemaps and browsers. See [doc/design.md](doc/design.md).
 
 ## Install
 

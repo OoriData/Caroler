@@ -4,6 +4,9 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import cached_property
+
+from selectolax.lexbor import LexborHTMLParser
 
 from caroler.url import fingerprint, host_of, normalize
 
@@ -57,6 +60,21 @@ class Response:
     body: bytes
     final_url: str
     fetcher: str
+
+    @cached_property
+    def media_type(self) -> str:
+        '''Content-Type without parameters, lowercased: 'text/html; charset=utf-8' → 'text/html'.'''
+        return self.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+
+    @cached_property
+    def tree(self) -> LexborHTMLParser | None:
+        '''
+        The parsed HTML (selectolax/lexbor), or None if this isn't an HTML response.
+        Parsed at most once, then shared by every matcher and handler that asks.
+        '''
+        if self.media_type not in ('text/html', 'application/xhtml+xml'):
+            return None
+        return LexborHTMLParser(self.body, encoding=True)  # detects charset from BOM / <meta>
 
 
 @dataclass(frozen=True)

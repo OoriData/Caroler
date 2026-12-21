@@ -1,6 +1,7 @@
 '''Crawl loop tests over an in-memory site: a real fetch function, no network, no mocks.'''
 
 import time
+from collections import Counter
 from dataclasses import replace
 
 from caroler.config import Config, CrawlSettings
@@ -189,3 +190,40 @@ def test_same_hosts_ignores_www():
     in_scope = same_hosts([Request('http://www.a.test/')])
     assert in_scope(Request('http://a.test/x')) and in_scope(Request('https://www.a.test/'))
     assert not in_scope(Request('http://b.a.test/'))
+
+
+# Plugins through a crawl
+
+async def test_crawl_with_plugins():
+    from caroler.dispatch import dispatch, load_plugins
+    head = ('<link rel="alternate" type="application/rss+xml" href="/feed.xml">'
+            '<link rel="https://api.w.org/" href="http://a.test/wp-json/">'
+            '<script type="application/ld+json">{"@type": "BlogPosting"}</script>')
+    api = 'http://a.test/wp-json/wp/v2/posts?per_page=100'
+    site = {
+        'http://a.test/': ('text/html', f'<head>{head}</head><a href="/p1">1</a><a href="/p2">2</a>'),
+        'http://a.test/p1': ('text/html', f'<head>{head}</head>'),
+        'http://a.test/p2': ('text/html', f'<head>{head}</head>'),
+        'http://a.test/feed.xml': ('application/rss+xml', '<rss version="2.0"><channel><title>F</title>'
+                                   '<item><link>http://a.test/p3</link></item></channel></rss>'),
+        'http://a.test/p3': ('text/html', ''),
+        api: ('application/json', '[{"id": 7, "link": "http://a.test/p1"}]'),
+    }
+    fetched, items = [], []
+
+    async def fetch(request):
+        fetched.append(request.url)
+        media_type, body = site[request.url]
+        return Response(request, 200, {'content-type': media_type}, body.encode(), request.url, 'site')
+
+    async def act(result):
+        items.extend(result.items)
+
+    interpret = dispatch(*load_plugins('links', 'jsonld', 'feeds', 'wordpress'))
+    outcomes = await crawl(['http://a.test/'], fetch=fetch, interpret=interpret, act=act,
+                           config=replace(FAST, politeness=Politeness(delay=0, concurrency=1)))
+    assert outcomes == {Outcome.DONE: 6}
+    assert sorted(fetched) == sorted(site)  # each fetched once, though every page points at the feed and API
+    assert set(fetched[1:3]) == {'http://a.test/feed.xml', api}  # shortcuts jump the queue
+    kinds = Counter(i['kind'] for i in items)
+    assert kinds == {'jsonld': 3, 'feed': 1, 'feed_entry': 1, 'wp_post': 1}

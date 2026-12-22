@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from importlib.metadata import entry_points
 
 import structlog
+from structlog.contextvars import bound_contextvars
 
 from caroler.match import Match
 from caroler.model import Result
@@ -67,8 +68,9 @@ def dispatch(*plugins):
         for label, rule in rules:
             if not rule.match(response):
                 continue
-            logger.debug('rule matched', rule=label)
-            result = await rule.handler(response)
+            with bound_contextvars(rule=label):  # so the handler's own log lines say which rule ran
+                logger.debug('rule matched')
+                result = await rule.handler(response)
             items.extend(result.items)
             for link in result.links:
                 links.setdefault(link.id, link)  # first (highest-priority) wins

@@ -159,6 +159,41 @@ Retry counts aren't persisted, so a resumed run starts them again. A retried req
 - Rerunning a finished crawl against the same state does nothing. Re-crawling with revalidation is part of the HTTP caching work **(planned)**.
 - The state file is per crawl. Two unrelated crawls sharing a file would see each other's requests as already done. Set `[crawl] state` per crawl, or to `""` for in-memory.
 
+## Observability
+
+One stream, many subscribers. The crawl emits an `Event(kind, at, request, data)` at each step, defined in `caroler.events`:
+
+| Kind | When | Data |
+|---|---|---|
+| `started` | Once, after the state file is restored | `pending` |
+| `queued` | New requests were added | `count`; `request` is the page that linked them, or `None` for seeds |
+| `released` | The frontier handed the request to the fetch stage | |
+| `fetched` | A response came back | `status`, `fetcher`, `from_cache`, `revalidated`, `bytes`, `seconds` |
+| `interpreted` | The interpret stage returned | `items`, `links`, `seconds` |
+| `retrying` | The request went back to the frontier | `reason`, `wait`, `attempt` |
+| `finished` | The request has an outcome | `outcome`, `stage`, and `reason` when there is one |
+| `ended` | Once, at the end | `outcomes` |
+
+- **Observers** are plain synchronous callables, passed as `crawl(..., observe=[...])`.
+  - They run inline, in order, inside the stage that emitted the event. So they see consistent state and need no locking, but they must be quick.
+  - An observer that raises is logged and skipped, and the crawl goes on.
+- **Logs are an observer too.** `log_event` always runs first. It logs `retrying` and failed `finished` events at info and everything else at debug. Every stage binds `request_id`, `url` and `stage` in the structlog context, and the plugin rule that's running is bound as `rule`.
+- **`Stats`** derives everything from events alone:
+  - counts by outcome, status, host and fetcher
+  - cache hits, revalidations and misses
+  - retries, bytes and items
+  - `pending` and `in_flight`
+  - fixed-bucket latency histograms for the fetch call and for release-to-outcome, which keep memory flat however long the crawl runs
+- **Dashboard** (`caroler.dashboard`, `cli` extra) is a rich `Live` view that keeps its own `Stats`. It redraws from the observer call, at most every 0.25 s, so it needs no refresh thread reading counters while the loop writes them.
+- **OpenTelemetry** (`caroler.otel`, `otel` extra: `opentelemetry-api` only, the SDK is the application's choice):
+  - Each request *attempt* is a `caroler.request` span, with child spans `caroler.fetch`, `caroler.interpret` and `caroler.act`. Spans are built from events with explicit timestamps, unlike Crawlee's monkey-patching instrumentor.
+  - The trade-off: those spans aren't *current* while a stage runs. Spans from your own fetch, interpret or act code, or from HTTP client instrumentation, therefore don't nest under them.
+  - Each attempt is its own trace. The parent page's id is an attribute, not a span link.
+- **CLI** (`caroler crawl`, fire, `cli` extra):
+  - Items go to stdout as JSON lines; logs, the dashboard and the closing `Stats` summary go to stderr.
+  - Plugins are chosen by entry-point name.
+  - The default config's relative state and cache paths make reruns resume.
+
 ## Configuration
 
 `caroler.config` defines one frozen dataclass for each TOML table: `[crawl]` is `CrawlSettings`, `[politeness]` is `Politeness`, and `[http]` is `HttpSettings`. They are grouped in `Config`, and `crawl(config=...)` takes one.
@@ -209,6 +244,7 @@ It doesn't yet strip tracking parameters, sort the query string or use the publi
 | aiohttp, not httpx or httpx2 | Pydantic forked httpx as `httpx2`, and Crawlee moved to the fork. aiohttp is mature, and it takes the proxy per request, which suits a proxy pool. |
 | Python 3.14+ | Matches Anya. The 3.14 stdlib `urllib.robotparser` handles wildcards and longest-match, so Caroler needs no extra robots.txt library. |
 | selectolax (lexbor) for HTML | Fast, and it detects the charset. Never BeautifulSoup or Parsel. |
+| One event stream; observers are sync callables | Stats, logs, dashboard and OTel can't disagree, and none of them needs locking or a thread. |
 | Retries through the frontier, not tenacity | A retry waits out its host's delay or backoff while other hosts proceed. No extra dependency. |
 | hishel's state machine for caching | RFC 9111 done properly (validators, Vary, invalidation), independent of the HTTP client. |
 | feedparser for RSS and Atom | Copes with the real-world mess of broken feeds. It is pure Python under the BSD license, and the feeds plugin needs it, so it is a core dependency. |
@@ -225,6 +261,5 @@ It doesn't yet strip tracking parameters, sort the query string or use the publi
 - **Cache-aware politeness:** don't use up a host's delay on a fresh cache hit.
 - **Dynamic pages:** a Playwright-API browser fetcher (patchright), with a CDP endpoint mode for Lightpanda and Obscura, plus escalation when a page is blocked or needs JavaScript. impit for browser-like TLS fingerprints.
 - **Proxies and sessions:** tiered proxy escalation.
-- **Observability:** an event stream, run statistics and optional OpenTelemetry spans. Every stage already binds `request_id`, `url` and `stage` in the structlog context.
 - **LLM plugins:** WordLoom prompts and an injected `inference` callable. LLM output is untrusted input.
 - **Main content:** `clean_html` and `html2markdown` from Amara.

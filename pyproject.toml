@@ -33,6 +33,9 @@ dependencies = [
 ]
 
 # Built-in plugins, registered like any third-party plugin would be
+[project.scripts]
+caroler = 'caroler.cli:main'  # needs the cli extra
+
 [project.entry-points.'caroler.plugins']
 links = 'caroler.plugins.links:plugin'
 jsonld = 'caroler.plugins.jsonld:plugin'
@@ -41,9 +44,18 @@ wordpress = 'caroler.plugins.wordpress:plugin'
 sitemaps = 'caroler.plugins.sitemaps:plugin'
 
 [project.optional-dependencies]
+cli = [
+  'fire>=0.7',
+  'rich>=13',
+]
+otel = [
+  'opentelemetry-api>=1.30',
+]
 test = [
   'pytest>=8',
   'pytest-asyncio',
+  'caroler[cli,otel]',
+  'opentelemetry-sdk>=1.30',  # in-memory span exporter
 ]
 
 [project.urls]

@@ -68,6 +68,34 @@ What this does today:
 
   Every stage can also be called on its own, outside a crawl.
 
+## Command line
+
+With the `cli` extra (`uv pip install '.[cli]'`):
+
+```bash
+caroler crawl https://example.com/ --config=config.toml --plugins=links,jsonld,feeds > items.jsonl
+caroler crawl https://example.com/ --dashboard > items.jsonl   # live summary on stderr
+```
+
+- Items go to stdout as JSON lines. Logs and the closing statistics go to stderr.
+- With no `--plugins`, every installed plugin is used.
+- The state and cache files are relative to the working directory, so running the same command again resumes.
+
+## Watching a crawl
+
+The crawl emits an event for each step of each request: queued, released, fetched, interpreted, retrying and finished. Pass observers (plain callables) to `crawl` to get them:
+
+```python
+stats = caroler.Stats()
+await caroler.crawl(seeds, observe=[stats])
+print(stats.summary())  # counts by outcome, status, host and fetcher, cache hits, p50/p90 latencies…
+```
+
+Logs are built from the same events. Two other observers come with extras:
+
+- **Dashboard** (`cli` extra): `caroler.dashboard.Dashboard`, a live rich view.
+- **OpenTelemetry** (`otel` extra): `caroler.otel.otel_observer()`. Each request attempt becomes a span, with a child span for each stage. You set up the SDK and exporter.
+
 ## Plugins
 
 Plugins are bundles of declarative rules. Each rule pairs a matcher, which tests the URL, the response or the page content, with a handler. `dispatch()` turns a set of plugins into an `interpret` stage:
@@ -104,7 +132,7 @@ Pass it straight to `dispatch()`. To make it available to `load_plugins()` by na
 
 Every setting has a default. To change any of them, copy [config.example.toml](config.example.toml) to `config.toml`, edit it, and load it with `caroler.load_config()`. The example file lists every key. Unknown tables or keys are errors, so a typo can't quietly fall back to a default.
 
-Not there yet: browsers, proxies, observability and LLM plugins. See [doc/design.md](doc/design.md).
+Not there yet: browsers, proxies and LLM plugins. See [doc/design.md](doc/design.md).
 
 ## Install
 
@@ -113,7 +141,7 @@ Requires Python 3.14+.
 ```bash
 uv venv --python 3.14
 source .venv/bin/activate
-uv pip install .
+uv pip install .            # or '.[cli]' for the command line and dashboard, '.[otel]' for OpenTelemetry
 ```
 
 Caroler installs as a real (non-editable) package. After changing anything under `pylib/`, reinstall:

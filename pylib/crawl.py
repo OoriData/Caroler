@@ -19,10 +19,11 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin
 
 import structlog
-from structlog.contextvars import bound_contextvars
+from structlog.contextvars import bound_contextvars, get_contextvars
 
 from caroler.cache import cached, open_storage
 from caroler.config import Config
+from caroler.events import Event, log_event
 from caroler.fetch import TRANSIENT_ERRORS, aiohttp_fetcher, new_session
 from caroler.frontier import Frontier
 from caroler.links import interpret_links
@@ -83,7 +84,7 @@ def parse_retry_after(value: str | None, now: datetime | None = None) -> float |
 
 
 async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope=None,
-                config: Config = Config(), clock=time.monotonic) -> Counter:
+                config: Config = Config(), observe=(), clock=time.monotonic) -> Counter:
     '''
     Crawl from `seeds` (URLs or Requests) and return a Counter of this run's outcomes.
     If the request budget ran out, the `limit` count is how many requests are still pending;
@@ -99,6 +100,8 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
       seeds' hosts. Seeds always go in.
     config: settings, e.g. from caroler.load_config('config.toml'). Rerunning with the same
       config.crawl.state file resumes; requests that already have an outcome aren't fetched again.
+    observe: callables `(Event) -> None` that get every crawl event, in order (see caroler.events),
+      e.g. a caroler.Stats. They run inline, so keep them quick; one that raises is logged and skipped.
     '''
     settings, retry = config.crawl, config.retry
     seeds = [s if isinstance(s, Request) else Request(s) for s in seeds]
@@ -106,6 +109,15 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
     frontier = Frontier(config.politeness)
     outcomes = Counter()
     wake = asyncio.Event()  # set whenever the frontier may have something newly ready
+    observers = (log_event, *observe)
+
+    def emit(kind, request=None, **data):
+        event = Event(kind, clock(), request, data)
+        for observer in observers:
+            try:
+                observer(event)
+            except Exception:  # recover: a faulty observer mustn't stop the crawl
+                logger.exception('observer failed', observer=repr(observer), kind=kind)
 
     def wanted(link):
         return scope(link) and (settings.max_depth is None or link.depth <= settings.max_depth)
@@ -122,21 +134,23 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
             stack.push_async_callback(storage.close)
             fetch = cached(fetch, storage)
 
-        async def enqueue(requests):
+        async def enqueue(requests, parent=None):
             new = frontier.add(requests)
             if new:
                 if store:
                     await store.add(new)
+                emit('queued', parent, count=len(new))
                 wake.set()
 
-        async def finish(request, outcome):
+        async def finish(request, outcome, reason=None):
             # Persist first: a crash after this point must not re-fetch, and the crawl
             # must not be seen as finished before the outcome is safe.
             if store:
                 await store.complete(request.id, outcome)
             frontier.complete(request)
             outcomes[outcome] += 1
-            logger.debug('request finished', outcome=str(outcome))
+            emit('finished', request, outcome=outcome, stage=get_contextvars().get('stage'),
+                 **({'reason': reason} if reason else {}))
             wake.set()
 
         async def retry_or_fail(request, reason, response=None):
@@ -148,24 +162,22 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
             frontier.hold(request.host, clock() + min(wait, retry.max_wait))
             if retries >= retry.max_retries or wait > retry.max_wait:
                 logger.info('giving up', reason=reason, retries=retries, wait=wait)
-                await finish(request, Outcome.FAILED)
+                await finish(request, Outcome.FAILED, reason)
                 return
-            logger.info('will retry', reason=reason, retry=retries + 1, wait=wait)
             frontier.requeue(replace(request, meta={**request.meta, 'retries': retries + 1}))
+            emit('retrying', request, reason=reason, wait=wait, attempt=retries + 1)
             wake.set()
 
         async def redirect(request, response):
             target = redirect_target(request, response)
             if target is None:
-                logger.info('redirect without usable location', status=response.status)
-                await finish(request, Outcome.FAILED)
+                await finish(request, Outcome.FAILED, 'redirect without usable location')
             elif target.meta['redirects'] > settings.max_redirects:
-                logger.info('too many redirects', target=target.url)
-                await finish(request, Outcome.FAILED)
+                await finish(request, Outcome.FAILED, f'too many redirects (to {target.url})')
             else:
                 # Target first, then the original's outcome (same crash-safety order as links)
                 logger.debug('redirected', target=target.url, in_scope=scope(target))
-                await enqueue([target] if scope(target) else [])
+                await enqueue([target] if scope(target) else [], request)
                 await finish(request, Outcome.REDIRECTED)
 
         robots = None
@@ -205,16 +217,19 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
                         if not allowed:
                             await finish(request, Outcome.DISALLOWED)
                             continue
+                    began = clock()
                     try:
                         response = await fetch(request)
                     except TRANSIENT_ERRORS as e:
                         await retry_or_fail(request, repr(e))
                         continue
-                    except Exception:  # recover: record the failure, keep crawling
+                    except Exception as e:  # recover: record the failure, keep crawling
                         logger.exception('fetch failed')
-                        await finish(request, Outcome.FAILED)
+                        await finish(request, Outcome.FAILED, repr(e))
                         continue
                     status = response.status
+                    emit('fetched', request, status=status, fetcher=response.fetcher, from_cache=response.from_cache,
+                         revalidated=response.revalidated, bytes=len(response.body), seconds=clock() - began)
                     if status in REDIRECT_STATUSES:
                         await redirect(request, response)
                     elif status in RETRY_STATUSES:
@@ -222,8 +237,7 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
                     elif status in (404, 410):
                         await finish(request, Outcome.GONE)
                     elif status >= 300:
-                        logger.info('unhandled status', status=status)
-                        await finish(request, Outcome.FAILED)
+                        await finish(request, Outcome.FAILED, f'unhandled status {status}')
                     elif response.from_cache and settings.skip_unchanged:
                         await finish(request, Outcome.UNCHANGED)
                     else:
@@ -234,15 +248,18 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
                 response = await interpret_q.get()
                 request = response.request
                 with bound_contextvars(request_id=request.id, url=request.url, stage='interpret'):
+                    began = clock()
                     try:
                         result = await interpret(response)
-                    except Exception:
+                    except Exception as e:
                         logger.exception('interpret failed')
-                        await finish(request, Outcome.FAILED)
+                        await finish(request, Outcome.FAILED, repr(e))
                         continue
+                    emit('interpreted', request, items=len(result.items), links=len(result.links),
+                         seconds=clock() - began)
                     # Children are persisted before the parent's outcome, so a crash in between
                     # re-fetches the parent rather than losing its links.
-                    await enqueue([link for link in result.links if wanted(link)])
+                    await enqueue([link for link in result.links if wanted(link)], request)
                     if act:
                         await act_q.put(result)
                     else:
@@ -255,12 +272,13 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
                 with bound_contextvars(request_id=request.id, url=request.url, stage='act'):
                     try:
                         await act(result)
-                    except Exception:
+                    except Exception as e:
                         logger.exception('act failed')
-                        await finish(request, Outcome.FAILED)
+                        await finish(request, Outcome.FAILED, repr(e))
                         continue
                     await finish(request, Outcome.DONE)
 
+        emit('started', pending=frontier.pending)
         await enqueue(seeds)
         released = 0
         async with asyncio.TaskGroup() as tg:
@@ -273,6 +291,7 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
                 request, wait = frontier.next_ready(clock()) if budget_left else (None, None)
                 if request:
                     released += 1
+                    emit('released', request)
                     if robots and not robots.known(request.url):
                         # Nothing more to this host until its robots.txt (and any Crawl-delay) is known
                         frontier.pause(request.host)
@@ -289,5 +308,6 @@ async def crawl(seeds, *, fetch=None, interpret=interpret_links, act=None, scope
 
     if frontier.pending:
         outcomes[Outcome.LIMIT] = frontier.pending
+    emit('ended', outcomes=dict(outcomes))
     logger.info('crawl finished', **{str(k): v for k, v in outcomes.items()})
     return outcomes

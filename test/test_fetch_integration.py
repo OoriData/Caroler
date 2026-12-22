@@ -1,6 +1,10 @@
 '''The aiohttp fetcher against a local aiohttp.web server (unowned code, so integration).'''
 
+import asyncio
+import json
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -36,6 +40,11 @@ async def tagged(request):
                         headers={'ETag': '"v1"', 'Cache-Control': 'no-cache'})
 
 
+async def article(request):
+    return web.Response(text='<script type="application/ld+json">{"@type": "Article", "headline": "Hi"}</script>',
+                        content_type='text/html')
+
+
 async def robots(request):
     return web.Response(text='User-agent: *\nDisallow: /big\n')
 
@@ -43,7 +52,8 @@ async def robots(request):
 @pytest.fixture
 async def server():
     app = web.Application()
-    app.add_routes([web.get('/', page), web.get('/big', big), web.get('/moved', moved), web.get('/tagged', tagged)])
+    app.add_routes([web.get('/', page), web.get('/big', big), web.get('/moved', moved), web.get('/tagged', tagged),
+                    web.get('/article', article)])
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '127.0.0.1', 0)
@@ -95,3 +105,18 @@ async def test_robots_over_http(tmp_path):
     finally:
         await runner.cleanup()
     assert outcomes == {Outcome.DONE: 1, Outcome.DISALLOWED: 1, Outcome.REDIRECTED: 1}
+
+
+@pytest.mark.parametrize('dashboard', [False, True])
+async def test_cli_writes_items_as_json_lines(server, tmp_path, dashboard):
+    caroler = Path(sys.executable).parent / 'caroler'
+    args = ['crawl', server + '/article', '--plugins=links,jsonld'] + (['--dashboard'] if dashboard else [])
+    proc = await asyncio.create_subprocess_exec(caroler, *args, cwd=tmp_path, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.PIPE)
+    out, err = await proc.communicate()
+    assert proc.returncode == 0, err.decode()
+    assert [json.loads(line) for line in out.decode().splitlines()] == [
+        {'kind': 'jsonld', 'url': server + '/article', 'type': 'Article',
+         'data': {'@type': 'Article', 'headline': 'Hi'}}]
+    assert ('1 finished' if dashboard else 'crawl stats') in err.decode()
+    assert (tmp_path / '.caroler' / 'frontier.sqlite3').exists()  # resumable by default, from the working dir
